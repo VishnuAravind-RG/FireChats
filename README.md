@@ -1,4 +1,35 @@
 # FireChats 🔥💬  
+
+## Direct messages in the Flutter client
+
+Start here for the implementation under `lib/`. The FastAPI sections below describe the original server design. The direct-message screen reads its conversation from Firestore and can optionally notify a WebSocket relay.
+
+### Run the offline delivery check
+
+From the repository root with Dart 3 installed, run the standalone script. It uses only the Dart standard library and a fake writer. No Firebase project or Flutter package resolution is needed.
+
+```sh
+dart message_delivery_check.dart
+```
+
+Expected output
+
+```text
+Write IDs: [1, 1, 2]. Confirmed sends: 2.
+```
+
+The first send fails after a second tap is ignored. Retrying the same text reuses the first document ID and timestamp. Sending the same text intentionally after confirmation creates a new document. The simulated relay fails on each successful write without triggering a second save.
+
+### How to check the screen
+
+The supplied checkout lacks a root Flutter manifest and the referenced background and profile PNGs. For a full build restore your original Flutter project dependencies, platform configuration and assets first. The direct screen imports Flutter Material, Firebase Auth, Cloud Firestore and web_socket_channel (use a version exposing WebSocketChannel.ready, such as 3.x). Configure Firebase Core for your own isolated test project. Do not commit credentials. The group screen has a separate socket implementation.
+
+From an authenticated test account, open a direct chat and send with the keyboard. While the progress bar is visible, type a second draft. Confirmation must preserve that draft. An unsuccessful write leaves the draft available. With Firestore offline, confirmation may stay pending until connectivity returns. Retry history loading separately if the message stream fails.
+
+Firestore is the authoritative history. Configure an optional trusted relay with `--dart-define=FIRECHATS_RELAY=wss://your-relay.example` only when your environment provides one. Use a base origin without a trailing slash. The client appends the user path and sends the message after Firestore confirms it. Incoming relay echoes no longer create documents. An unavailable relay has a manual retry action. Both peers need Firestore access. This workflow does not support relay-only peers or guarantee exactly-once delivery across app restarts. Retry identity is scoped to the current composer.
+
+## Original project overview
+
 **A Scalable Real-Time Chat Application**
 
 FireChats is a real-time chat application built using **FastAPI WebSockets** and **Firebase**, designed to support secure one-to-one and group messaging with media sharing. The project focuses on real-time communication, scalability, and clean backend architecture.
