@@ -1,10 +1,9 @@
+import 'dart:async';
+import 'message_delivery.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:web_socket_channel/io.dart';
-import 'package:web_socket_channel/html.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:convert';
 
 class ChatScreen extends StatefulWidget {
@@ -26,116 +25,108 @@ class ChatScreen extends StatefulWidget {
 class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
-  late WebSocketChannel _channel;
-  String? currentUserId;
+  final MessageDelivery _delivery = MessageDelivery();
+  WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _events;
+  late final String? currentUserId;
+  late final String _chatId;
+  late final CollectionReference<Map<String, dynamic>> _messages;
+  late Stream<QuerySnapshot<Map<String, dynamic>>> _history;
+  String? _error;
+  bool _relayDown = false;
+  static const _relay = String.fromEnvironment('FIRECHATS_RELAY');
 
   @override
   void initState() {
     super.initState();
     currentUserId = FirebaseAuth.instance.currentUser?.uid;
-    if (currentUserId != null) {
-      _connectWebSocket();
-    }
+    if (currentUserId == null) return;
+    _chatId = ([currentUserId!, widget.userId]..sort()).join('_');
+    _messages = FirebaseFirestore.instance.collection('chats')
+        .doc(_chatId).collection('messages');
+    _listen();
+    if (_relay.isNotEmpty) _connectWebSocket();
+  }
+
+  void _listen() {
+    _history = _messages.orderBy('timestamp').snapshots();
   }
 
   void _connectWebSocket() {
-    String url = "ws://192.168.75.1:12345/ws/$currentUserId";
-
-    _channel = kIsWeb
-        ? HtmlWebSocketChannel.connect(url)
-        : IOWebSocketChannel.connect(url);
-
-    _channel.stream.listen(
-      (message) {
-        print("📥 Received message: $message");
-        _handleIncomingMessage(message);
-      },
-      onError: (error) {
-        print("❌ WebSocket error: $error");
-      },
-      onDone: () {
-        print("⚠ WebSocket closed. Reconnecting...");
-        _connectWebSocket();
-      },
-    );
-  }
-
-  String getChatId() {
-    List<String> ids = [currentUserId!, widget.userId];
-    ids.sort();
-    return ids.join("_");
-  }
-
-  void _sendMessage() {
-    if (_messageController.text.trim().isEmpty) return;
-
-    String messageText = _messageController.text.trim();
-    String chatId = getChatId();
-    Timestamp timestamp = Timestamp.now(); // ✅ Firestore Timestamp
-
-    Map<String, dynamic> messageData = {
-      "chatId": chatId,
-      "senderId": currentUserId,
-      "receiverId": widget.userId,
-      "message": messageText,
-      "timestamp": timestamp, // ✅ Firestore Timestamp
-      "seen": false
-    };
-
-    FirebaseFirestore.instance
-        .collection('chats')
-        .doc(chatId)
-        .collection('messages')
-        .add(messageData)
-        .then((_) {
-      _messageController.clear();
-      _scrollToBottom();
-    });
-
-    // ✅ Send timestamp as milliseconds for WebSocket
-    _channel.sink.add(jsonEncode({
-      "chatId": chatId,
-      "senderId": currentUserId,
-      "receiverId": widget.userId,
-      "message": messageText,
-      "timestamp": timestamp.millisecondsSinceEpoch, // ✅ WebSocket timestamp
-      "seen": false
-    }));
-  }
-
-  void _handleIncomingMessage(String message) {
-    var decodedMessage = jsonDecode(message);
-
-    // ✅ Convert WebSocket timestamp back to Firestore Timestamp
-    if (decodedMessage["timestamp"] is int) {
-      decodedMessage["timestamp"] =
-          Timestamp.fromMillisecondsSinceEpoch(decodedMessage["timestamp"]);
-    }
-
-    // ✅ Store received message in Firestore if it doesn't exist
-    String chatId = getChatId();
-    FirebaseFirestore.instance
-        .collection('chats')
-        .doc(chatId)
-        .collection('messages')
-        .where("timestamp", isEqualTo: decodedMessage["timestamp"])
-        .get()
-        .then((snapshot) {
-      if (snapshot.docs.isEmpty) {
-        FirebaseFirestore.instance
-            .collection('chats')
-            .doc(chatId)
-            .collection('messages')
-            .add(decodedMessage);
+    _events?.cancel();
+    _channel?.sink.close();
+    _channel = null;
+    _relayDown = false;
+    try {
+      final endpoint = Uri.parse('$_relay/ws/${Uri.encodeComponent(currentUserId!)}');
+      if (endpoint.scheme != 'wss' || endpoint.host.isEmpty) {
+        throw const FormatException('Expected a secure relay');
       }
-    });
+      final channel = WebSocketChannel.connect(endpoint);
+      _channel = channel;
+      void disconnected() {
+        if (mounted && identical(_channel, channel)) {
+          setState(() => _relayDown = true);
+        }
+      }
+      // Both clients already subscribe to Firestore. Echoes are never writes.
+      _events = channel.stream.listen((_) {},
+          onError: (Object _) => disconnected(), onDone: disconnected,
+          cancelOnError: true);
+      channel.ready.catchError((Object _) => disconnected());
+    } catch (_) {
+      _relayDown = true;
+    }
+  }
 
-    setState(() {}); // ✅ Refresh UI
+  Future<void> _sendMessage() async {
+    final draft = _messageController.text;
+    if (draft.trim().isEmpty || _delivery.busy) return;
+    if (FirebaseAuth.instance.currentUser?.uid != currentUserId) {
+      setState(() => _error = 'Your session changed. Reopen the conversation.');
+      return;
+    }
+    setState(() => _error = null);
+    try {
+      final sent = await _delivery.send(
+        draft: draft,
+        create: (text) => {
+          'messageId': _messages.doc().id,
+          'chatId': _chatId,
+          'senderId': currentUserId,
+          'receiverId': widget.userId,
+          'message': text,
+          'timestamp': Timestamp.now(),
+          'seen': false,
+        },
+        persist: (message) => _messages.doc(message['messageId'] as String).set(message),
+        notify: (message) {
+          if (!mounted || _relayDown || _channel == null) return;
+          try {
+            _channel!.sink.add(jsonEncode({
+              ...message,
+              'timestamp': (message['timestamp'] as Timestamp).millisecondsSinceEpoch,
+            }));
+          } catch (_) {
+            setState(() => _relayDown = true);
+          }
+        },
+      );
+      if (!mounted || !sent) return;
+      if (_messageController.text == draft) _messageController.clear();
+      _scrollToBottom();
+    } catch (_) {
+      if (mounted) {
+        _error = 'Send unconfirmed. Send the unchanged draft again to retry.';
+      }
+    } finally {
+      if (mounted) setState(() {});
+    }
   }
 
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
+      if (mounted && _scrollController.hasClients) {
         _scrollController.animateTo(
           _scrollController.position.maxScrollExtent,
           duration: const Duration(milliseconds: 300),
@@ -147,7 +138,10 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   Widget build(BuildContext context) {
-    String chatId = getChatId();
+    if (currentUserId == null) {
+      return Scaffold(appBar: AppBar(title: const Text('Chat')),
+          body: const Center(child: Text('Sign in to open this conversation.')));
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -161,21 +155,22 @@ class _ChatScreenState extends State<ChatScreen> {
                       as ImageProvider, // ✅ Default image fallback
             ),
             const SizedBox(width: 10),
-            Text(widget.userName),
+            Expanded(child: Text(widget.userName, overflow: TextOverflow.ellipsis)),
           ],
         ),
       ),
       body: Column(
         children: [
           Expanded(
-            child: StreamBuilder<QuerySnapshot>(
-              stream: FirebaseFirestore.instance
-                  .collection('chats')
-                  .doc(chatId)
-                  .collection('messages')
-                  .orderBy('timestamp', descending: false) // ✅ Correct order
-                  .snapshots(),
+            child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+              stream: _history,
               builder: (context, snapshot) {
+                if (snapshot.hasError) {
+                  return Center(child: TextButton(
+                    onPressed: () => setState(_listen),
+                    child: const Text('Could not load messages. Retry'),
+                  ));
+                }
                 if (snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(child: CircularProgressIndicator());
                 }
@@ -190,7 +185,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   controller: _scrollController,
                   itemCount: messages.length,
                   itemBuilder: (context, index) {
-                    var messageData = messages[index].data() as Map<String, dynamic>;
+                    var messageData = messages[index].data();
 
                     // ✅ Convert timestamp properly
                     var timestampData = messageData['timestamp'];
@@ -206,9 +201,9 @@ class _ChatScreenState extends State<ChatScreen> {
                     bool isMe = messageData['senderId'] == currentUserId;
 
                     return _buildMessageBubble(
-                      messageData['message'],
+                      messageData['message'] is String ? messageData['message'] : 'Unsupported message',
                       isMe,
-                      messageData['seen'],
+                      messageData['seen'] == true,
                       timestamp,
                     );
                   },
@@ -216,7 +211,16 @@ class _ChatScreenState extends State<ChatScreen> {
               },
             ),
           ),
-          _buildMessageComposer(),
+          if (_relayDown)
+            TextButton(
+              onPressed: () => setState(_connectWebSocket),
+              child: const Text('Relay offline. Firestore still active. Retry relay'),
+            ),
+          if (_error != null)
+            Semantics(liveRegion: true, child: Text(_error!)),
+          if (_delivery.busy)
+            const LinearProgressIndicator(semanticsLabel: 'Waiting for confirmation'),
+          SafeArea(top: false, child: _buildMessageComposer()),
         ],
       ),
     );
@@ -272,13 +276,16 @@ class _ChatScreenState extends State<ChatScreen> {
           Expanded(
             child: TextField(
               controller: _messageController,
+              textInputAction: TextInputAction.send,
+              onSubmitted: (_) => _sendMessage(),
               decoration: const InputDecoration(
                   hintText: "Type a message", border: InputBorder.none),
             ),
           ),
           IconButton(
               icon: const Icon(Icons.send, color: Color(0xFF075E54)),
-              onPressed: _sendMessage),
+              tooltip: _delivery.busy ? 'Sending' : 'Send message',
+              onPressed: _delivery.busy ? null : _sendMessage),
         ],
       ),
     );
@@ -288,7 +295,8 @@ class _ChatScreenState extends State<ChatScreen> {
   void dispose() {
     _messageController.dispose();
     _scrollController.dispose();
-    _channel.sink.close();
+    _events?.cancel();
+    _channel?.sink.close();
     super.dispose();
   }
 }
