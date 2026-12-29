@@ -20,6 +20,18 @@ Write IDs: [1, 1, 2]. Confirmed sends: 2.
 
 The first send fails after a second tap is ignored. Retrying the same text reuses the first document ID and timestamp. Sending the same text intentionally after confirmation creates a new document. The simulated relay fails on each successful write without triggering a second save.
 
+### Find a direct message
+
+With Dart 3 on PATH, run this independent fixture from the repository root. It uses no packages or network.
+
+```sh
+dart history_search_check.dart
+```
+
+Expected output is `Matches [0, 2, 4] | refreshed 4 | cleared 5`. The indices are zero-based. The check covers duplicates, literal brackets, mixed case, malformed fields, a new snapshot and out-of-range dates.
+
+In a direct chat, type a draft, open **Search conversation** and enter `meet`. Matching messages stay in conversation order. New snapshots update the results. Clear the field or close search to restore all rows and keep the draft. Invalid legacy times display **Time unavailable**. Search uses literal case-insensitive substrings on the current Firestore snapshot. It keeps lowercase text in memory and scans it per query. The existing subscription still loads the full conversation.
+
 ### How to check the screen
 
 The supplied checkout lacks a root Flutter manifest and the referenced background and profile PNGs. For a full build restore your original Flutter project dependencies, platform configuration and assets first. The direct screen imports Flutter Material, Firebase Auth, Cloud Firestore and web_socket_channel (use a version exposing WebSocketChannel.ready, such as 3.x). Configure Firebase Core for your own isolated test project. Do not commit credentials. The group screen has a separate socket implementation.

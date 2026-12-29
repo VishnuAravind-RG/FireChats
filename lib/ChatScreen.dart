@@ -1,3 +1,4 @@
+import 'history_search.dart';
 import 'dart:async';
 import 'message_delivery.dart';
 import 'package:flutter/material.dart';
@@ -33,6 +34,16 @@ class _ChatScreenState extends State<ChatScreen> {
   late final CollectionReference<Map<String, dynamic>> _messages;
   late Stream<QuerySnapshot<Map<String, dynamic>>> _history;
   String? _error;
+  bool _searching = false;
+  final _query = ValueNotifier<String>('');
+  QuerySnapshot<Map<String, dynamic>>? _indexed;
+  late HistorySearch _index;
+
+  void _toggleSearch() {
+    setState(() => _searching = !_searching);
+    _query.value = '';
+  }
+
   bool _relayDown = false;
   static const _relay = String.fromEnvironment('FIRECHATS_RELAY');
 
@@ -114,7 +125,7 @@ class _ChatScreenState extends State<ChatScreen> {
       );
       if (!mounted || !sent) return;
       if (_messageController.text == draft) _messageController.clear();
-      _scrollToBottom();
+      if (!_searching) _scrollToBottom();
     } catch (_) {
       if (mounted) {
         _error = 'Send unconfirmed. Send the unchanged draft again to retry.';
@@ -146,6 +157,13 @@ class _ChatScreenState extends State<ChatScreen> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF075E54),
+        actions: [
+          IconButton(
+            tooltip: _searching ? 'Close search' : 'Search conversation',
+            icon: Icon(_searching ? Icons.close : Icons.search),
+            onPressed: _toggleSearch,
+          ),
+        ],
         title: Row(
           children: [
             CircleAvatar(
@@ -161,6 +179,16 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       body: Column(
         children: [
+          if (_searching)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: TextField(
+                autofocus: true,
+                textInputAction: TextInputAction.search,
+                decoration: const InputDecoration(labelText: 'Find in conversation'),
+                onChanged: (value) => _query.value = value,
+              ),
+            ),
           Expanded(
             child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
               stream: _history,
@@ -179,33 +207,46 @@ class _ChatScreenState extends State<ChatScreen> {
                   return const Center(child: Text("No messages yet."));
                 }
 
-                var messages = snapshot.data!.docs;
-
-                return ListView.builder(
-                  controller: _scrollController,
-                  itemCount: messages.length,
-                  itemBuilder: (context, index) {
-                    var messageData = messages[index].data();
-
-                    // ✅ Convert timestamp properly
-                    var timestampData = messageData['timestamp'];
-                    DateTime timestamp;
-                    if (timestampData is Timestamp) {
-                      timestamp = timestampData.toDate();
-                    } else if (timestampData is int) {
-                      timestamp = DateTime.fromMillisecondsSinceEpoch(timestampData);
-                    } else {
-                      timestamp = DateTime.now();
+                final data = snapshot.data!;
+                final messages = data.docs;
+                if (!identical(data, _indexed)) {
+                  _index = HistorySearch(messages.map((doc) => doc.data()['message']));
+                  _indexed = data;
+                }
+                return ValueListenableBuilder<String>(
+                  valueListenable: _query,
+                  builder: (context, query, _) {
+                    final filtering = query.trim().isNotEmpty;
+                    final hits = filtering ? _index.matches(query) : null;
+                    if (hits != null && hits.isEmpty) {
+                      return Center(child: TextButton(
+                        onPressed: _toggleSearch,
+                        child: const Text('No matches. Show all messages'),
+                      ));
                     }
-
-                    bool isMe = messageData['senderId'] == currentUserId;
-
-                    return _buildMessageBubble(
-                      messageData['message'] is String ? messageData['message'] : 'Unsupported message',
-                      isMe,
-                      messageData['seen'] == true,
-                      timestamp,
-                    );
+                    return Column(children: [
+                      if (hits != null)
+                        Semantics(liveRegion: true, child: Text('${hits.length} matches')),
+                      Expanded(child: ListView.builder(
+                        key: ValueKey(query),
+                        controller: _scrollController,
+                        itemCount: hits?.length ?? messages.length,
+                        itemBuilder: (context, index) {
+                          final row = messages[hits?[index] ?? index].data();
+                          final raw = row['timestamp'];
+                          final time = raw is Timestamp
+                              ? raw.toDate()
+                              : legacyMessageTime(raw);
+                          final text = row['message'];
+                          return _buildMessageBubble(
+                            text is String ? text : 'Unsupported message',
+                            row['senderId'] == currentUserId,
+                            row['seen'] == true,
+                            time,
+                          );
+                        },
+                      )),
+                    ]);
                   },
                 );
               },
@@ -227,7 +268,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _buildMessageBubble(
-      String message, bool isMe, bool seen, DateTime timestamp) {
+      String message, bool isMe, bool seen, DateTime? timestamp) {
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 5, horizontal: 10),
       child: Align(
@@ -249,7 +290,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        "${timestamp.hour}:${timestamp.minute.toString().padLeft(2, '0')}",
+                        timestamp == null ? 'Time unavailable' : "${timestamp.hour}:${timestamp.minute.toString().padLeft(2, '0')}",
                         style:
                             const TextStyle(fontSize: 12, color: Colors.grey),
                       ),
@@ -293,6 +334,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _query.dispose();
     _messageController.dispose();
     _scrollController.dispose();
     _events?.cancel();
